@@ -7,7 +7,7 @@
  *              Tire) carry the real SKU/brand as cart-item metadata, and the
  *              real price is verified server-side against the live AutoSync
  *              API on every total calculation, never trusted from the browser.
- * Version: 0.10.14
+ * Version: 0.10.15
  *
  * Install: upload the zip via Plugins -> Add New Plugin -> Upload Plugin,
  * then Activate. After the first install, updates are automatic (see below) -
@@ -2059,20 +2059,81 @@ function aswb_debug_log($event, $data) {
 }
 
 function aswb_lookup_real_price($type, $brand, $sku) {
+    $row = aswb_lookup_part($type, $brand, $sku);
+    return $row['price'];
+}
+
+// ONE request that answers both "what does this really cost" and "who supplies
+// it". Memoised for the request, because the order-line hook below asks the
+// same question about the same line that aswb_verify_cart_prices() already
+// asked moments earlier during the same checkout - without this, every order
+// would pay for the lookup twice.
+//
+// i-supplierId is added ONLY when the core site has supplier settings switched
+// on. Off, the parameter is never sent, nothing is recorded, and the plugin
+// behaves exactly as it did before - which is what makes the switch a clean
+// rollback rather than a migration.
+function aswb_lookup_part($type, $brand, $sku) {
+    static $memo = [];
+    $key = $type . '|' . $brand . '|' . $sku;
+    if (isset($memo[$key])) return $memo[$key];
+    $out = ['price' => null, 'supplier' => ''];
     $endpoint = $type === 'tire' ? '/tires' : '/wheels';
     $listKey = $type === 'tire' ? 'Tires' : 'Wheels'; // response is {"MoreItems":..., "Tires"/"Wheels": [...]}, not a bare array - confirmed via direct curl, not assumed
-    $url = ASWB_AUTOSYNC_API_BASE . $endpoint . '?' . http_build_query([
+    $params = [
         'key' => aswb_get_api_key(),
         'f-pn' => $sku,
         'f-brand' => $brand,
         'i-price' => 'true',
-    ]);
+    ];
+    if (aswb_delivery_enabled()) $params['i-supplierId'] = 'true';
+    $url = ASWB_AUTOSYNC_API_BASE . $endpoint . '?' . http_build_query($params);
     $response = wp_remote_get($url, ['timeout' => 8]);
-    if (is_wp_error($response) || wp_remote_retrieve_response_code($response) !== 200) return null;
+    if (is_wp_error($response) || wp_remote_retrieve_response_code($response) !== 200) return $out;
     $body = json_decode(wp_remote_retrieve_body($response), true);
     $items = is_array($body) ? ($body[$listKey] ?? []) : [];
-    if (empty($items[0]['Price'])) return null;
-    return (float) $items[0]['Price'];
+    if (empty($items[0]['Price'])) { $memo[$key] = $out; return $out; }
+    $out['price'] = (float) $items[0]['Price'];
+    $out['supplier'] = isset($items[0]['SupplierId']) ? trim((string) $items[0]['SupplierId']) : '';
+    $memo[$key] = $out;
+    return $out;
+}
+
+// -- Who supplied a line, for the shop's own records -------------------------
+// Read from the core site's fee-config.php, which is key-protected and
+// server-to-server. These names are deliberately NOT in the storefront's
+// client.js: that file is downloaded by every visitor, and a supplier name is
+// ours, not the customer's. Nothing here is ever rendered to a customer.
+function aswb_delivery_settings() {
+    $s = aswb_fee_settings();
+    $d = isset($s['delivery']) && is_array($s['delivery']) ? $s['delivery'] : [];
+    return [
+        'enabled'   => !empty($d['enabled']),
+        'tiers'     => isset($d['tiers']) && is_array($d['tiers']) ? $d['tiers'] : [],
+        'map'       => isset($d['map']) && is_array($d['map']) ? $d['map'] : [],
+        'suppliers' => isset($d['suppliers']) && is_array($d['suppliers']) ? $d['suppliers'] : [],
+    ];
+}
+
+function aswb_delivery_enabled() {
+    $d = aswb_delivery_settings();
+    return $d['enabled'];
+}
+
+// "US Auto Force (#47) - National". '' when there is nothing honest to say -
+// settings off, no supplier returned, or a core site too old to send the block.
+// An id we cannot name still records the id, because "which supplier was this"
+// is the whole question the line exists to answer.
+function aswb_supplier_order_label($supplierId) {
+    $id = trim((string) $supplierId);
+    if ($id === '') return '';
+    $d = aswb_delivery_settings();
+    if (!$d['enabled']) return '';
+    $name = isset($d['suppliers'][$id]) ? (string) $d['suppliers'][$id] : 'Supplier unknown - check AutoSync';
+    $tierKey = isset($d['map'][$id]) ? (string) $d['map'][$id] : 'national';
+    $label = isset($d['tiers'][$tierKey]['label']) && trim((string) $d['tiers'][$tierKey]['label']) !== ''
+        ? (string) $d['tiers'][$tierKey]['label'] : ucfirst($tierKey);
+    return $name . ' (#' . $id . ') - ' . $label;
 }
 
 // Catalog image URLs travel from the browser with the cart item. An order
@@ -2213,4 +2274,46 @@ add_action('woocommerce_checkout_create_order_line_item', function ($item, $cart
     // it is read back by the thumbnail filter, not something to read.
     $image = aswb_safe_image_url($as['image'] ?? '');
     if ($image !== '') $item->add_meta_data('_autosync_image', $image);
+    // Who supplied this line, for the shop only. Underscore is what hides it
+    // from the CUSTOMER; the admin order screen shows underscore keys unless
+    // they are named in woocommerce_hidden_order_itemmeta, and this one is
+    // deliberately NOT named there - the shop owner is exactly who needs it.
+    //
+    // It is added only when the core site has supplier settings switched on,
+    // because that is the only state in which a supplier was ever read.
+    $supplier = aswb_supplier_order_label(aswb_lookup_part($as['type'], $as['brand'], $as['sku'])['supplier']);
+    if ($supplier !== '') $item->add_meta_data('_autosync_supplier', $supplier);
+}, 10, 4);
+
+// The store's own new-order email, and ONLY that one.
+//
+// The underscore above buys the customer-facing half for free, and takes the
+// shop's email with it: WooCommerce's email item table renders VISIBLE meta
+// only, so the supplier would reach the admin order screen and never the one
+// place the shop owner actually reads. Hence a second, explicit rendering,
+// keyed on the email id - new_order is the store's notification; customer
+// emails (customer_processing_order, customer_completed_order, the invoice)
+// must never show it.
+//
+// woocommerce_order_item_meta_end does not say which email it is rendering
+// into, so the id is captured from the email header hook that runs immediately
+// before it and cleared immediately after. Cleared rather than left set because
+// WooCommerce sends several emails in one request and a stale id would leak
+// this onto the customer's copy.
+add_action('woocommerce_email_before_order_table', function ($order, $sent_to_admin, $plain_text, $email) {
+    $GLOBALS['aswb_email_id'] = ($email && isset($email->id)) ? (string) $email->id : '';
+}, 1, 4);
+add_action('woocommerce_email_after_order_table', function () {
+    $GLOBALS['aswb_email_id'] = '';
+}, 99);
+add_action('woocommerce_order_item_meta_end', function ($item_id, $item, $order, $plain_text) {
+    if (!isset($GLOBALS['aswb_email_id']) || $GLOBALS['aswb_email_id'] !== 'new_order') return;
+    if (!is_object($item) || !method_exists($item, 'get_meta')) return;
+    $supplier = (string) $item->get_meta('_autosync_supplier');
+    if ($supplier === '') return;
+    if ($plain_text) {
+        echo "\n" . 'Supplier: ' . $supplier;
+    } else {
+        echo '<br><small style="color:#777;">Supplier: ' . esc_html($supplier) . '</small>';
+    }
 }, 10, 4);
