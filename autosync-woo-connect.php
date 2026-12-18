@@ -7,7 +7,7 @@
  *              Tire) carry the real SKU/brand as cart-item metadata, and the
  *              real price is verified server-side against the live AutoSync
  *              API on every total calculation, never trusted from the browser.
- * Version: 0.10.15
+ * Version: 0.10.16
  *
  * Install: upload the zip via Plugins -> Add New Plugin -> Upload Plugin,
  * then Activate. After the first install, updates are automatic (see below) -
@@ -2279,10 +2279,17 @@ add_action('woocommerce_checkout_create_order_line_item', function ($item, $cart
     // they are named in woocommerce_hidden_order_itemmeta, and this one is
     // deliberately NOT named there - the shop owner is exactly who needs it.
     //
-    // It is added only when the core site has supplier settings switched on,
-    // because that is the only state in which a supplier was ever read.
-    $supplier = aswb_supplier_order_label(aswb_lookup_part($as['type'], $as['brand'], $as['sku'])['supplier']);
-    if ($supplier !== '') $item->add_meta_data('_autosync_supplier', $supplier);
+    // THE ENABLED CHECK IS HERE, BEFORE THE LOOKUP, AND THE POSITION IS THE
+    // POINT. aswb_supplier_order_label() also returns '' when the feature is
+    // off - but by then aswb_lookup_part() has already run, and on any request
+    // where its memo misses (an admin-created order, or a line that
+    // aswb_verify_cart_prices() never asked about) that is a live API call per
+    // line added to order creation on a site with this feature switched OFF.
+    // A feature that is off has to cost an existing client site nothing.
+    if (aswb_delivery_enabled()) {
+        $supplier = aswb_supplier_order_label(aswb_lookup_part($as['type'], $as['brand'], $as['sku'])['supplier']);
+        if ($supplier !== '') $item->add_meta_data('_autosync_supplier', $supplier);
+    }
 }, 10, 4);
 
 // The store's own new-order email, and ONLY that one.
