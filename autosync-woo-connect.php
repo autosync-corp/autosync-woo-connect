@@ -7,7 +7,7 @@
  *              Tire) carry the real SKU/brand as cart-item metadata, and the
  *              real price is verified server-side against the live AutoSync
  *              API on every total calculation, never trusted from the browser.
- * Version: 0.10.16
+ * Version: 0.10.17
  *
  * Install: upload the zip via Plugins -> Add New Plugin -> Upload Plugin,
  * then Activate. After the first install, updates are automatic (see below) -
@@ -2249,6 +2249,23 @@ add_filter('woocommerce_hidden_order_itemmeta', function ($keys) {
     $keys[] = '_autosync_image';
     return $keys;
 });
+
+// ...but the supplier IS for the shop, so it stays visible there - and the
+// admin view prints the RAW key, which is why it read '_autosync_supplier:'.
+// html-order-item-meta.php renders $meta->display_key and supplies the colon
+// itself, so labelling it here matches the email exactly.
+//
+// THIS CANNOT REACH A CUSTOMER, and the reason is worth keeping:
+// WC_Order_Item::get_formatted_meta_data() defaults $hideprefix to '_' and
+// `continue`s on an underscore key BEFORE display_key is ever built. Only the
+// admin view, which passes '' to see everything, gets this far. Read out of
+// WooCommerce's own source, not assumed.
+add_filter('woocommerce_order_item_display_meta_key', function ($display_key, $meta, $item) {
+    if (is_object($meta) && isset($meta->key) && $meta->key === '_autosync_supplier') {
+        return 'Supplier';
+    }
+    return $display_key;
+}, 10, 3);
 
 // Order emails ship with images off by default, which would leave the line art
 // above rendering nowhere a customer actually looks.
