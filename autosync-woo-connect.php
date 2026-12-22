@@ -7,7 +7,7 @@
  *              Tire) carry the real SKU/brand as cart-item metadata, and the
  *              real price is verified server-side against the live AutoSync
  *              API on every total calculation, never trusted from the browser.
- * Version: 0.10.18
+ * Version: 0.10.19
  *
  * Install: upload the zip via Plugins -> Add New Plugin -> Upload Plugin,
  * then Activate. After the first install, updates are automatic (see below) -
@@ -1160,6 +1160,52 @@ function aswb_ship_area_states() {
     return $out;
 }
 
+// The states as a human list: "California", "California and Nevada",
+// "California, Nevada and Oregon". The PHP twin of shipAreaNames() in
+// js/setup.js, built from aswb_us_states() so a name here can never
+// disagree with the name the storefront prints.
+function aswb_ship_area_names($area) {
+    $table = aswb_us_states();
+    $names = [];
+    foreach ($area as $c) $names[] = isset($table[$c]) ? $table[$c] : $c;
+    $n = count($names);
+    if ($n === 0) return '';
+    if ($n === 1) return $names[0];
+    return implode(', ', array_slice($names, 0, -1)) . ' and ' . $names[$n - 1];
+}
+
+// TRANSCRIBED LOGIC - the PHP twin of shipAreaFill() in js/setup.js, which
+// has a pointer back to this function. Editing one without the other is
+// how 0.10.18 shipped: the storefront substituted {states} and the server
+// refusal did not, so a blocked customer read the literal text
+// "We only ship to {states}." The two must fill the same tokens the same
+// way, because they render the SAME client-authored message - the one in
+// autosyncadmin's Shipping Area card.
+//
+// Blank means the built-in wording, exactly like every checkoutText field.
+// An unknown token resolves to '' rather than being left on screen as raw
+// braces, which is also what the JS does.
+//
+// {business} is read straight off the fee-config payload, NOT through
+// aswb_business_name(), even though every other plugin-side message uses
+// that helper. The helper falls back to the WordPress site title, and the
+// JS twin falls back to nothing - so on a site with no businessName the
+// checkout panel and this refusal would print two different sentences from
+// one template. Matching the JS exactly is worth more here than matching
+// the plugin's other messages: this is the half the customer reads second.
+function aswb_ship_area_fill($txt, $builtIn, $area) {
+    $s = is_string($txt) ? trim($txt) : '';
+    if ($s === '') $s = $builtIn;
+    $fees = aswb_fee_settings();
+    $v = [
+        'states'   => aswb_ship_area_names($area),
+        'business' => isset($fees['businessName']) ? (string) $fees['businessName'] : '',
+    ];
+    return preg_replace_callback('/\{([A-Za-z0-9_]+)\}/', function ($m) use ($v) {
+        return isset($v[$m[1]]) ? (string) $v[$m[1]] : '';
+    }, (string) $s);
+}
+
 add_action('woocommerce_store_api_cart_errors', 'aswb_block_out_of_shipping_area', 10, 2);
 function aswb_block_out_of_shipping_area($errors, $cart) {
     // Same guard as the install check above, and for the same reason:
@@ -1188,13 +1234,25 @@ function aswb_block_out_of_shipping_area($errors, $cart) {
     // here" would be a confident, wrong answer.
     if ($state === '' || in_array($state, $area, true)) return;
 
+    // The client's message is a TEMPLATE, not finished copy - the same
+    // string the storefront panel renders, with the same {states} and
+    // {business} tokens in it. It has to be filled here too; printing it
+    // raw was the 0.10.18 bug.
+    //
+    // The built-in names the customer's own state as well, which the
+    // storefront's built-in cannot do - the page is telling a browser it
+    // will not be able to pay, this is telling a customer their order was
+    // refused, and naming the state is the difference between the two.
     $fees = aswb_fee_settings();
-    $msg = isset($fees['shipAreaMessage']) ? trim((string) $fees['shipAreaMessage']) : '';
-    if ($msg === '') {
-        $names = implode(', ', $area);
-        $msg = 'We are not able to ship to ' . $state . '. We currently ship to ' . $names
-             . ' only. You can still choose installation at our shop, or contact us.';
-    }
+    $builtIn = 'We are not able to ship to ' . $state . '. We currently ship to '
+             . '{states} only. You can still choose installation at our shop, or contact us.';
+    $raw = isset($fees['shipAreaMessage']) ? $fees['shipAreaMessage'] : '';
+    $msg = aswb_ship_area_fill($raw, $builtIn, $area);
+    // A template whose every token is empty fills to nothing, and an error
+    // with no text refuses the order without saying why. autosyncadmin will
+    // not save a blank message while an area is set, but the plugin is not
+    // the thing enforcing that, so it does not get to assume it.
+    if (trim($msg) === '') $msg = aswb_ship_area_fill('', $builtIn, $area);
     $errors->add('aswb_out_of_shipping_area', $msg);
 }
 
