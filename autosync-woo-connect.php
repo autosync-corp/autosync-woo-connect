@@ -7,7 +7,7 @@
  *              Tire) carry the real SKU/brand as cart-item metadata, and the
  *              real price is verified server-side against the live AutoSync
  *              API on every total calculation, never trusted from the browser.
- * Version: 0.10.17
+ * Version: 0.10.18
  *
  * Install: upload the zip via Plugins -> Add New Plugin -> Upload Plugin,
  * then Activate. After the first install, updates are automatic (see below) -
@@ -1114,6 +1114,88 @@ function aswb_block_unresolved_install($errors, $cart) {
     $errors->add('aswb_install_location_unresolved',
         'We could not tell which of our locations this installation is for. '
         . 'Please go back, choose your install location, and try again.');
+}
+
+// -- A SHIPPED order to a state this client does not ship to is refused -----
+// The storefront already disables Pay for this, with the client's own message
+// beside the State box. This is the half that cannot be skipped: a stale tab,
+// a cached older checkout, or a direct call to the Store API all bypass the
+// browser, and "the frontend checks it" has never been a reason not to.
+//
+// WHY NOT WOOCOMMERCE SHIPPING ZONES, which is the obvious way to do this:
+// two reasons, both found by reading this file.
+//
+//   1. aswb_provision_shipping_methods() above walks EVERY zone, zone 0
+//      included, and adds an enabled Free Shipping method to any zone that
+//      has none. A zone-based area block works by creating exactly that
+//      state - no method outside the area - so the plugin's own repair tool
+//      is built to undo it. It runs on activation and from a button on the
+//      settings page, so it would be undone at an unpredictable moment.
+//   2. An install order needs a shipping rate to exist at all (see
+//      aswb_price_shipping_rates and the note on it): the checkout throws if
+//      the rate list comes back empty, for BOTH modes. It survives a
+//      state-limited zone today only because the storefront sends the SHOP's
+//      address on an install order - so a client whose shop sits outside
+//      their own ship-to list would lose install checkout entirely.
+//
+// Refusing here instead leaves every zone exactly as the client set it up,
+// cannot break install, and is reversible by clearing one field in
+// autosyncadmin.
+//
+// INERT BY DEFAULT, and that matters more here than anywhere else in this
+// file: a plugin release reaches every site at once. aswb_ship_area_states()
+// returns an empty list for a site that never set an area, for a core site
+// still serving a fee-config.php that predates the key, and for a core site
+// that is unreachable (the fallback option has no such key either). All three
+// mean "ships everywhere", which is what every site did before this existed.
+function aswb_ship_area_states() {
+    $fees = aswb_fee_settings();
+    $raw = isset($fees['shipAreaStates']) ? $fees['shipAreaStates'] : [];
+    if (!is_array($raw)) $raw = explode(',', (string) $raw);
+    $out = [];
+    foreach ($raw as $v) {
+        $c = aswb_normalize_state($v);
+        if ($c !== '' && !in_array($c, $out, true)) $out[] = $c;
+    }
+    return $out;
+}
+
+add_action('woocommerce_store_api_cart_errors', 'aswb_block_out_of_shipping_area', 10, 2);
+function aswb_block_out_of_shipping_area($errors, $cart) {
+    // Same guard as the install check above, and for the same reason:
+    // validate_cart() is not unique to checkout, and 409-ing a cart page
+    // because the customer has not typed an address yet would be worse than
+    // the problem being solved.
+    if (empty($GLOBALS['aswb_is_checkout_request'])) return;
+    if (!($errors instanceof WP_Error)) return;
+
+    // INSTALL IS NEVER LIMITED. The car comes to the shop.
+    if (aswb_effective_mode() !== 'ship') return;
+
+    $area = aswb_ship_area_states();
+    if (!$area) return; // no area set - ships everywhere, as before
+
+    // aswb_taxable_state('ship') is the customer's own shipping address with
+    // the billing address as its fallback, resolved server-side and not
+    // steerable by a crafted call - the same value the sales tax goes
+    // through. Reusing it is the point: an order cannot be taxed as one state
+    // and area-checked as another.
+    $state = aswb_taxable_state('ship');
+
+    // A state we cannot read is NOT refused. The address validation
+    // WooCommerce already runs is the right place to catch an unusable
+    // address, and turning "we could not parse this" into "we do not deliver
+    // here" would be a confident, wrong answer.
+    if ($state === '' || in_array($state, $area, true)) return;
+
+    $fees = aswb_fee_settings();
+    $msg = isset($fees['shipAreaMessage']) ? trim((string) $fees['shipAreaMessage']) : '';
+    if ($msg === '') {
+        $names = implode(', ', $area);
+        $msg = 'We are not able to ship to ' . $state . '. We currently ship to ' . $names
+             . ' only. You can still choose installation at our shop, or contact us.';
+    }
+    $errors->add('aswb_out_of_shipping_area', $msg);
 }
 
 add_action('woocommerce_cart_calculate_fees', 'aswb_apply_fees', 10, 1);
